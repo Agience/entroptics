@@ -32,15 +32,16 @@ Measured against the FFT, the benchmark ``research/benchmarks/operator_vs_fft.py
 """
 from __future__ import annotations
 
+import itertools
 from dataclasses import dataclass, field
 
 import numpy as np
 
 from . import environment as _env
 from .dynamics import ModePowers
-from .null_providers import tw1_quantile
+from .null_providers import _rank_of, tw1_quantile, tw_quantile
 
-__all__ = ["operator_read", "OperatorRead"]
+__all__ = ["operator_read", "OperatorRead", "glue", "Gluing", "PairGlue"]
 
 
 def _round_off_rank(s: np.ndarray, shape) -> int:
@@ -72,12 +73,17 @@ def _deepest(T: int, F: int):
     return best
 
 
-def _edge(p: int, me: int, nh: int, q: float) -> float:
+def _edge(p: int, me: int, nh: int, q: float, *, complex_: bool = False) -> float:
     """Johnstone (2008): the largest root of ``(A + B)^-1 B``, ``A ~ W_p(me)``, ``B ~ W_p(nh)``, has
-    logit ``~ mu + sigma TW1``; this is its ``q`` quantile on the root's own scale."""
-    s = me + nh - 1
-    g = 2 * np.arcsin(np.sqrt((min(p, nh) - 0.5) / s))
-    ph = 2 * np.arcsin(np.sqrt((max(p, nh) - 0.5) / s))
+    logit ``~ mu + sigma TW1``; this is its ``q`` quantile on the root's own scale.
+
+    ``complex_`` takes the complex Wishart's own adjustment, as ``null_providers.johnstone`` does
+    for the screen edge (Chiani 2014 eq. 33-34: offsets ``-1/2`` real, ``0`` complex), and ``q``
+    is then a TW2 quantile.  Its delivered level is measured in ``tests/test_gluing.py``."""
+    a = 0.0 if complex_ else 0.5
+    s = me + nh - 2 * a
+    g = 2 * np.arcsin(np.sqrt((min(p, nh) - a) / s))
+    ph = 2 * np.arcsin(np.sqrt((max(p, nh) - a) / s))
     mu = 2 * np.log(np.tan((ph + g) / 2))
     sig = (16.0 / s ** 2 / (np.sin(ph + g) ** 2 * np.sin(ph) * np.sin(g))) ** (1 / 3)
     return float(1 / (1 + np.exp(-(mu + sig * q))))
@@ -248,3 +254,277 @@ def operator_read(W, *, far: float = 0.05) -> OperatorRead:
     modes = ModePowers(mu=mu, alpha=alpha, beta=np.angle(mu), power=P,
                        share=P / tot if tot > 0 else P * 0.0)
     return OperatorRead(modes=modes, K=int(K), depth=int(d), levels=lv)
+
+
+# ── gluing: what several views of one set of rows share ─────────────────────────────────────────
+
+_DRAWS = 199      # surrogate draws per sampled null; the exact Monte Carlo rank needs >= 1/far - 1
+
+
+@dataclass(frozen=True)
+class PairGlue:
+    """What two views share (EXPERIMENTAL): ``G`` canonical correlations of their resolved bases
+    stand above ``edge`` (a threshold on ``s**2``; ``None`` when either view resolves nothing)."""
+    G:    int
+    s:    np.ndarray                 # every canonical correlation, descending
+    edge: float | None
+
+
+@dataclass(frozen=True)
+class Gluing:
+    """The gluing read of several views of the same rows (EXPERIMENTAL).
+
+    ``K[v]`` is view ``v``'s resolved count, ``pairs[(v, w)]`` (``v < w``) what two views share.
+    ``triple[(a, b, c)]`` holds, for each third view ``u`` in ``(a, b, c)`` order, how many of the
+    modes the other two share are also in ``u``.  Rows on an ordered axis have no triple read:
+    its null assumes exchangeable rows, so ``triple`` raises there."""
+    K:       tuple
+    pairs:   dict
+    ordered: bool
+    _triple: dict | None = field(default=None, repr=False)
+
+    def G(self, v: int, w: int) -> int:
+        """The shared count of views ``v`` and ``w``, in either order."""
+        return self.pairs[(min(v, w), max(v, w))].G
+
+    @property
+    def triple(self) -> dict:
+        if self.ordered:
+            raise ValueError("the triple read's null is a parametric surrogate with exchangeable "
+                             "rows; rows on an ordered axis have no triple read")
+        return self._triple
+
+
+def _resolve(X: np.ndarray, far: float, null, seed: int):
+    """``K``, the resolved basis ``Q`` (``(n, K)``, orthonormal), and the view's measured spiked
+    structure: noise level, debiased spike strengths ``theta``, feature directions ``V``, and the
+    squared overlap ``c`` of each sample score with its population score."""
+    from .batch import resolved_batch
+    r = resolved_batch(X[None], fold=False, far=far, null=null, seed=seed, device="cpu")
+    K = int(np.asarray(r.K_signal)[0])
+    Xc = X - X.mean(0)
+    U, S, Vh = np.linalg.svd(Xc, full_matrices=False)
+    n1, D = Xc.shape[0] - 1, Xc.shape[1]
+    if K >= min(n1, D):
+        raise ValueError(f"a view resolves {K} modes of its {D} features on {n1 + 1} rows; the "
+                         f"noise level needs a remainder")
+    sigma2 = float(np.sum(S[K:] ** 2) / ((n1 - K) * (D - K)))
+    gam = D / n1
+    lam = S[:K] ** 2 / (n1 * sigma2)
+    disc = np.maximum((lam - 1 - gam) ** 2 - 4 * gam, 0.0)
+    theta = np.maximum(((lam - 1 - gam) + np.sqrt(disc)) / 2, np.sqrt(gam))
+    c = np.clip((1 - gam / theta ** 2) / (1 + 1 / theta), 0.0, 1.0)
+    return K, U[:, :K], dict(sigma=np.sqrt(sigma2), theta=theta, V=Vh[:K], c=c, D=D)
+
+
+def _basis(X: np.ndarray, K: int) -> np.ndarray:
+    """The ``K`` leading left singular vectors of the centred ``X``, from its feature Gram."""
+    Xc = X - X.mean(0)
+    w, V = np.linalg.eigh(Xc.conj().T @ Xc)
+    V = V[:, ::-1][:, :K]
+    return Xc @ V / np.sqrt(w[::-1][:K])
+
+
+def _cca(Qa: np.ndarray, Qb: np.ndarray):
+    """Canonical correlations of two orthonormal bases, with each side's canonical directions in
+    its own coordinates."""
+    Ua, s, Vh = np.linalg.svd(Qa.conj().T @ Qb, full_matrices=False)
+    return np.clip(s, 0.0, 1.0), Ua, Vh.conj().T
+
+
+def _glue_pairs(reads, n, far, cx, rng=None, ordered=False, G=None):
+    """Per pair ``v < w``: ``(PairGlue, A_v, A_w)`` -- each side's glued directions in its own
+    coordinates.  ``G`` fixes the counts (a surrogate keeps the measured structure)."""
+    q = tw_quantile(far, complex_=cx)
+    out = {}
+    for v, w in itertools.combinations(range(len(reads)), 2):
+        (Kv, Qv), (Kw, Qw) = reads[v], reads[w]
+        s, Av, Aw = _cca(Qv, Qw)
+        if Kv == 0 or Kw == 0:
+            e = None
+        elif ordered:
+            # the shift null: w's rows rolled against v's keep both sides' serial structure
+            e = _rank_of([_cca(Qv, np.roll(Qw, int(k), axis=0))[0][0] ** 2
+                             for k in rng.integers(1, n, size=_DRAWS)], far)
+        else:
+            p, h = min(Kv, Kw), max(Kv, Kw)
+            if n - 1 - h < p + 1:
+                raise ValueError(f"views {v} and {w} resolve {Kv} and {Kw} modes on {n} rows; the "
+                                 f"Jacobi edge needs n - 1 - max(K) > min(K)")
+            e = _edge(p, n - 1 - h, h, q, complex_=cx)
+        g = (0 if e is None else int(np.sum(s ** 2 > e))) if G is None else G[(v, w)]
+        out[(v, w)] = (PairGlue(G=g, s=s, edge=e), Av[:, :g], Aw[:, :g])
+    return out
+
+
+def _dirs(glue, v, w):
+    """View ``v``'s glued directions toward ``w``, its count and the shared correlations."""
+    pg, Aa, Ab = glue[(min(v, w), max(v, w))]
+    return (Aa if v < w else Ab), pg.G, pg.s[:pg.G]
+
+
+def _triple_s(reads, glue):
+    """Per third view ``u``: squared canonical correlations of the other two's glued variates
+    (the second view's side) against ``u``'s resolved basis."""
+    out = []
+    for u in range(3):
+        v, w = [i for i in range(3) if i != u]
+        A, g, _ = _dirs(glue, w, v)
+        out.append(np.zeros(0) if g == 0 or reads[u][0] == 0
+                   else _cca(reads[w][1] @ A, reads[u][1])[0] ** 2)
+    return out
+
+
+def _forced(K, glue) -> int:
+    """The triple overlap the pair counts force: ``G_vw + G_vu`` beyond ``K_v`` cannot be pair-only."""
+    best = 0
+    for v in range(3):
+        w, u = [i for i in range(3) if i != v]
+        best = max(best, _dirs(glue, v, w)[1] + _dirs(glue, v, u)[1] - K[v])
+    return best
+
+
+def _normal(rng, shape, cx):
+    z = rng.standard_normal(shape)
+    return (z + 1j * rng.standard_normal(shape)) / np.sqrt(2.0) if cx else z
+
+
+def _surrogate(fits, glue, m, n, rng, cx):
+    """Feature-level views with each view's measured spiked structure and the measured pair
+    structure, with exactly ``m`` triple modes; returns the surrogate ``(K, Q)`` reads.
+
+    View ``v``'s latent axes, in its ``Q`` coordinates, are its glued directions with each partner
+    (the first ``m`` shared by all three) and the orthogonal rest.  A shared axis carries one
+    factor seen by both views at latent correlation ``r = s / sqrt(c_v c_w)``: the measured
+    canonical correlation corrected by each side's score overlap along that axis.  The data are
+    ``X_v = L_v R_v^T diag(sigma sqrt(theta)) V_v + sigma eps_v``, so each view's own noise enters
+    its scores through its feature directions as it does in the real data."""
+    K = [f["V"].shape[0] for f in fits]
+    R, cdir, slot = [], [], {}
+    for v in range(3):
+        w, u = [j for j in range(3) if j != v]
+        (Aw, gw, _), (Au, gu, _) = _dirs(glue, v, w), _dirs(glue, v, u)
+        D = np.column_stack([Aw[:, :m], Aw[:, m:], Au[:, m:]])
+        if D.shape[1] > K[v]:
+            raise ValueError(f"a surrogate with {m} triple modes does not fit K={K}")
+        Qr, Rr = np.linalg.qr(np.column_stack([D, np.eye(K[v])]))
+        d = np.diag(Rr)[:K[v]]
+        ad = np.abs(d)
+        Rv = Qr[:, :K[v]] * np.where(ad == 0, 1.0, d / np.where(ad == 0, 1.0, ad))
+        R.append(Rv)
+        cdir.append((np.abs(Rv) ** 2).T @ fits[v]["c"])
+        for i in range(gw):
+            slot[(v, w, i)] = i
+        for i in range(gu):
+            slot[(v, u, i)] = i if i < m else gw + (i - m)
+
+    def rcorr(v, w, i):
+        s = _dirs(glue, v, w)[2][i]
+        den = cdir[v][slot[(v, w, i)]] * cdir[w][slot[(w, v, i)]]
+        return 1.0 if den <= 0 else min(s / np.sqrt(den), 1.0)
+
+    L = [_normal(rng, (n, K[v]), cx) for v in range(3)]
+    for i in range(m):
+        f = _normal(rng, n, cx)
+        r = {frozenset(p): rcorr(*p, i) for p in itertools.combinations(range(3), 2)}
+        for v in range(3):
+            w, u = [j for j in range(3) if j != v]
+            a = min(np.sqrt(r[frozenset((v, w))] * r[frozenset((v, u))]
+                            / max(r[frozenset((w, u))], 1e-12)), 1.0)
+            L[v][:, i] = a * f + np.sqrt(1 - a * a) * L[v][:, i]
+    for v, w in itertools.combinations(range(3), 2):
+        for i in range(m, _dirs(glue, v, w)[1]):
+            f, r = _normal(rng, n, cx), rcorr(v, w, i)
+            for x, y in ((v, w), (w, v)):
+                j = slot[(x, y, i)]
+                L[x][:, j] = np.sqrt(r) * f + np.sqrt(1 - r) * L[x][:, j]
+    reads = []
+    for v in range(3):
+        fv = fits[v]
+        X = ((L[v] @ R[v].T) * (fv["sigma"] * np.sqrt(fv["theta"]))) @ fv["V"]
+        X = X + fv["sigma"] * _normal(rng, (n, fv["D"]), cx)
+        reads.append((K[v], _basis(X, K[v])))
+    return reads
+
+
+def _triple(reads, fits, glue, n, far, rng, cx) -> tuple:
+    """Per third view, the triple count by the parametric null: from the forced overlap ``m``,
+    the ``(m+1)``-th ``s**2`` of the real read is tested against the exact Monte Carlo floor of
+    the same statistic over surrogates with ``m`` triple modes; ``m`` grows while it clears."""
+    K = [k for k, _ in reads]
+    G = {p: pg.G for p, (pg, _, _) in glue.items()}
+    real = _triple_s(reads, glue)
+    m0, cap, cache = _forced(K, glue), min(G.values()), {}
+
+    def null(m):
+        if m not in cache:
+            cache[m] = [_triple_s(sr, _glue_pairs(sr, n, far, cx, G=G))
+                        for sr in (_surrogate(fits, glue, m, n, rng, cx) for _ in range(_DRAWS))]
+        return cache[m]
+
+    out = []
+    for u in range(3):
+        m = m0
+        while m < min(cap, len(real[u])) and real[u][m] > _rank_of(
+                [d[u][m] for d in null(m)], far):
+            m += 1
+        out.append(m)
+    return tuple(out)
+
+
+def glue(frames, *, far: float = 0.05, seed: int = 0, ordered: bool = False) -> Gluing:
+    """The gluing read (EXPERIMENTAL): what several views of the same rows share, pair by pair and
+    three at a time.  See :class:`Gluing` for what it returns.
+
+    ``frames``: two or more ``(n, D_v)`` arrays on the same ``n`` rows -- each view its own
+    features, its own basis and its own ``D_v``; all real or all complex.  Each view's resolved
+    count ``K_v`` is its own read against the floor, and its resolved basis ``Q_v`` is its ``K_v``
+    leading left singular vectors on the rows.  Canonical correlations do not change under an
+    invertible map inside either view, so each view's own frame drops out.
+
+    Pair: the canonical correlations of ``Q_v`` against ``Q_w``, counted above the Jacobi-ensemble
+    Tracy-Widom edge (Johnstone 2008) at ``far``; a complex view takes TW2 and the complex
+    centring.  Triple, for each set of three views and each third view ``u``: the squared canonical
+    correlations of the other two's glued variates against ``Q_u``.  Those carry ``O(1/sqrt n)``
+    weight from modes shared by one pair only, so the null is parametric: surrogate views with each
+    view's measured noise level, debiased spikes and feature directions and the measured pair
+    structure, holding a given number of triple modes.  The count starts at the overlap the pair
+    counts force and grows while the next correlation clears the exact Monte Carlo floor at ``far``.
+
+    ``ordered``: the rows lie on an ordered axis with serial dependence (time, a scan), so they are
+    not exchangeable.  ``K_v`` is then read against the ``circular_shift`` floor, the pair count
+    against a circular shift of one view's rows against the other's, and there is no triple read.
+    Both shifts hold while the correlation length is short against ``n``."""
+    from .null_providers import circular_shift, floor_from_null_sampler, mp
+    far = float(far)
+    if not 0.0 < far < 1.0:
+        raise ValueError(f"far must be in (0, 1); got {far!r}")
+    if len(frames) < 2:
+        raise ValueError(f"gluing needs two or more views; got {len(frames)}")
+    Xs = [np.asarray(_env.to_numpy(X)) for X in frames]
+    if any(X.ndim != 2 for X in Xs):
+        raise ValueError(f"every view must be (n, D); got shapes {[X.shape for X in Xs]}")
+    n = int(Xs[0].shape[0])
+    if any(X.shape[0] != n for X in Xs):
+        raise ValueError(f"the views must share their rows; got row counts {[X.shape[0] for X in Xs]}")
+    kinds = {bool(np.iscomplexobj(X)) for X in Xs}
+    if len(kinds) > 1:
+        raise ValueError("the views must be all real or all complex")
+    cx = kinds.pop()
+    Xs = [X.astype(complex if cx else float) for X in Xs]
+    if not all(np.all(np.isfinite(X)) for X in Xs):
+        raise ValueError("gluing reads complete views; a view has a non-finite value")
+    null = floor_from_null_sampler(circular_shift) if ordered else mp
+    fit = [_resolve(X, far, null, seed + v) for v, X in enumerate(Xs)]
+    reads = [(k, Q) for k, Q, _ in fit]
+    rng = np.random.default_rng(seed)
+    glued = _glue_pairs(reads, n, far, cx, rng=rng, ordered=ordered)
+    triple = None
+    if not ordered:
+        triple = {}
+        for sub in itertools.combinations(range(len(Xs)), 3):
+            g3 = {(i, j): glued[(sub[i], sub[j])] for i, j in itertools.combinations(range(3), 2)}
+            triple[sub] = _triple([reads[v] for v in sub], [fit[v][2] for v in sub], g3, n, far,
+                                  rng, cx)
+    return Gluing(K=tuple(k for k, _ in reads), pairs={p: pg for p, (pg, _, _) in glued.items()},
+                  ordered=bool(ordered), _triple=triple)

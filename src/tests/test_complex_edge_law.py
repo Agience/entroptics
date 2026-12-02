@@ -19,6 +19,7 @@ import pytest
 from entroptics import Projection
 from entroptics import null_providers as npv
 from entroptics.entropy import MAD_SCALE, MAD_SCALE_C
+from conftest import binom_two_sided_p as _binom_two_sided_p, binom_upper_p as _binom_upper_p
 
 
 def _far(N, F, complex_, trials=300):
@@ -31,23 +32,6 @@ def _far(N, F, complex_, trials=300):
             W = (W + 1j * g.standard_normal((N, F))) / np.sqrt(2.0)   # same total power
         hits += Projection(W, null=npv.mp).K_signal >= 1        # the TW edge law under test
     return hits / trials
-
-
-def _binom_two_sided_p(k, n, p):
-    """Exact two-sided binomial p-value: the total probability of every outcome no more
-    likely than the observed one.  No normal approximation, so it stays exact in the tail
-    where a 4-sigma band on a rate reaches below zero and stops discriminating."""
-    from math import comb
-    pk = comb(n, k) * p ** k * (1 - p) ** (n - k)
-    return sum(comb(n, j) * p ** j * (1 - p) ** (n - j)
-               for j in range(n + 1)
-               if comb(n, j) * p ** j * (1 - p) ** (n - j) <= pk * (1 + 1e-12))
-
-
-def _binom_upper_p(k, n, p):
-    """Exact one-sided binomial p-value: the probability of k or more hits at rate p."""
-    from math import comb
-    return sum(comb(n, j) * p ** j * (1 - p) ** (n - j) for j in range(k, n + 1))
 
 
 def test_complex_screens_hold_their_stated_false_alarm_level():

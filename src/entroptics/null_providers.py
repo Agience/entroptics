@@ -69,6 +69,8 @@ plugs any method -- or its own callback -- via ``null=``:
       floor_from_null_sampler(surrogate) turn any surrogate into a provider (block bootstrap,
                                          phase randomisation, a physics null, ...).
       shuffle_in_time, top_spectrum_value   the example surrogate + the scoring building block.
+      circular_shift                     the surrogate for serially dependent rows: each column
+                                         rolled by its own offset, its autocorrelation kept.
   (5) weighted aggregation -- the screen is a weighted mean of an ensemble:
       weighted_effective(stack, w)       CLOSED FORM.  A weighted mean has per-cell variance
                                          Var(X)/effective_n with Kish's count, so the aggregate
@@ -507,6 +509,19 @@ def shuffle_in_time(X: np.ndarray, rng) -> np.ndarray:
     different shuffling scheme would draw a different sample of the same null.
     """
     return rng.permuted(np.asarray(X), axis=0)
+
+
+def circular_shift(X: np.ndarray, rng) -> np.ndarray:
+    """The surrogate for rows on an ordered axis with serial dependence: roll each column by its
+    own uniform offset along the rows.  Every column keeps its own autocorrelation exactly (up to
+    the one wrap point), and cross-column alignment is destroyed -- the null for "do the columns
+    share structure" when the rows are not exchangeable, where ``shuffle_in_time`` would also
+    destroy the serial structure and floor the read too low.  Valid while the correlation length
+    is short against the row count."""
+    A = np.asarray(X)
+    T, F = A.shape
+    rows = (np.arange(T)[:, None] + rng.integers(0, T, size=F)[None, :]) % T
+    return A[rows, np.arange(F)[None, :]]
 
 
 def floor_from_null_sampler(surrogate: Callable[[np.ndarray, "np.random.Generator"], np.ndarray],

@@ -1,0 +1,57 @@
+name: zenodo
+
+# The Zenodo version of a release tag, called by each Entroptics repository's tag workflow once its
+# GitHub release exists:
+#
+#     zenodo:
+#       needs: release
+#       uses: Agience/entroptics/.github/workflows/zenodo.yml@main
+#       with:
+#         tag: ${{ github.ref_name }}
+#         pdf: research/PAPER.pdf
+#       secrets: inherit
+#
+# The version holds the tag zip and the paper PDF as its own file, and its description opens with
+# a "Paper (PDF)" link (tools/zenodo/release.py). A tag already on Zenodo is skipped. The calling
+# repository holds a ZENODO_TOKEN secret, and Zenodo's GitHub webhook is off for it, so this is
+# the one path that makes a version.
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "the release tag, for example v0.1.4"
+        type: string
+        required: true
+      pdf:
+        description: "the paper, relative to the repository root"
+        type: string
+        default: research/PAPER.pdf
+    secrets:
+      ZENODO_TOKEN:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  zenodo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: actions/checkout@v4
+        with:
+          repository: Agience/entroptics
+          ref: main
+          path: .entroptics-release
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Make the Zenodo version
+        env:
+          ZENODO_TOKEN: ${{ secrets.ZENODO_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          PDF: ${{ inputs.pdf }}
+        run: python .entroptics-release/tools/zenodo/release.py --repo "$GITHUB_REPOSITORY" --tag "$TAG" --pdf "$PDF"

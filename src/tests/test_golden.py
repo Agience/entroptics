@@ -12,6 +12,7 @@ from entroptics import aperture as A
 from conftest import build_W
 
 GOLDEN = json.loads((Path(__file__).parent / "golden" / "optics.json").read_text())
+GLUING = json.loads((Path(__file__).parent / "golden" / "gluing.json").read_text())
 
 
 def _assert_match(got: dict, exp: dict):
@@ -50,3 +51,20 @@ def test_free_and_method_optics_agree():
     assert set(a) == set(b)
     for k in a:
         assert a[k] == pytest.approx(b[k], rel=1e-9, abs=1e-12) if isinstance(a[k], float) else a[k] == b[k]
+
+
+@pytest.mark.parametrize("key", sorted(GLUING))
+def test_gluing_golden(key):
+    """The gluing read of each fixed layout: counts exact, edges and correlations to round-off."""
+    from golden._generate import gluing_cases, gluing_record
+    (name, cx), = [(n, c) for k, n, c in gluing_cases() if k == key]
+    got, exp = gluing_record(name, cx), GLUING[key]
+    assert got["K"] == exp["K"] and got["triple"] == exp["triple"]
+    assert set(got["pairs"]) == set(exp["pairs"])
+    for p, e in exp["pairs"].items():
+        g = got["pairs"][p]
+        assert g["G"] == e["G"], p
+        assert (g["edge"] is None) == (e["edge"] is None), p
+        if e["edge"] is not None:
+            assert g["edge"] == pytest.approx(e["edge"], rel=1e-12), p
+        assert g["s"] == pytest.approx(e["s"], rel=1e-8, abs=1e-10), p

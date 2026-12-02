@@ -491,7 +491,7 @@ def test_weighted_effective_covers_at_the_level_it_was_asked_for():
     """COVERAGE, not a ratio band: the realised error must fall below the floor about
     (1 - far) of the time, scored by the exact binomial tail at a stated false-failure budget.
     A k-sigma band on a rate stops discriminating in the tail -- see test_complex_edge_law."""
-    from math import comb
+    from conftest import binom_two_sided_p
     from entroptics import null_providers as npv
     far, n_inst = 0.05, 40
     below = 0
@@ -500,10 +500,7 @@ def test_weighted_effective_covers_at_the_level_it_was_asked_for():
         truth, s, stack, C = _signed_aggregate(rng, 1500, 0.3, "iid")
         proj = Projection(C, far=far, null=npv.weighted_effective(stack, s))
         below += float(proj.noise_floor) >= _true_top(C, truth, Projection(C))
-    n, q = n_inst, 1 - far
-    pk = comb(n, below) * q ** below * (1 - q) ** (n - below)
-    pv = sum(comb(n, j) * q ** j * (1 - q) ** (n - j) for j in range(n + 1)
-             if comb(n, j) * q ** j * (1 - q) ** (n - j) <= pk * (1 + 1e-12))
+    pv = binom_two_sided_p(below, n_inst, 1 - far)
     assert pv > 1e-4, (below, n_inst, pv)
 
 

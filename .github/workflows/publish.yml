@@ -41,7 +41,7 @@ jobs:
           python -m twine check dist/*
       # A tag can be MOVED -- a history rewrite force-pushes every tag, and each one fires this
       # workflow again. Without this, an old version is rebuilt and its release re-uploaded, and
-      # anything subscribed to releases (the Zenodo webhook) treats that as a new event.
+      # anything subscribed to releases treats that as a new event.
       - name: Is this version already released?
         id: existing
         if: startsWith(github.ref, 'refs/tags/v')
@@ -69,3 +69,13 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           skip-existing: true
+
+  # The Zenodo version of the tag, with the paper as its own file (zenodo.yml).
+  zenodo:
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/zenodo.yml
+    with:
+      tag: ${{ github.ref_name }}
+      pdf: research/PAPER.pdf
+    secrets: inherit

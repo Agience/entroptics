@@ -12,6 +12,17 @@ version.
 
 ## [Unreleased]
 
+### Added
+- **`experimental.glue`: what several views of one set of rows share.** Each view's resolved count
+  is its own read. Two views share the canonical correlations of their resolved bases that stand
+  above the Jacobi-ensemble Tracy-Widom edge (TW2, with the complex centring, for complex views).
+  For three views, `triple` counts the modes all three share, per third view. Its null is a
+  parametric surrogate that keeps each view's measured spikes and the measured pair structure.
+  With `ordered=True`, for rows with serial dependence, each view's count is read against the
+  new `null_providers.circular_shift` floor and the pair count against a circular shift of one
+  view's rows. Ordered rows have no triple read. Fixed layouts live in `tests/gluing_layouts.py`,
+  and the read is pinned in `tests/golden/gluing.json`.
+
 ### Planned
 - **A heavy-tail guard that reads the noise, not the modes.** The row bound behind the switched
   floor (`null_providers.row_influence`) measures how much any single row lifts the *top*
