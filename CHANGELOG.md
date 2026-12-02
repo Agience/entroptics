@@ -12,17 +12,6 @@ version.
 
 ## [Unreleased]
 
-### Added
-- **`experimental.glue`: what several views of one set of rows share.** Each view's resolved count
-  is its own read. Two views share the canonical correlations of their resolved bases that stand
-  above the Jacobi-ensemble Tracy-Widom edge (TW2, with the complex centring, for complex views).
-  For three views, `triple` counts the modes all three share, per third view. Its null is a
-  parametric surrogate that keeps each view's measured spikes and the measured pair structure.
-  With `ordered=True`, for rows with serial dependence, each view's count is read against the
-  new `null_providers.circular_shift` floor and the pair count against a circular shift of one
-  view's rows. Ordered rows have no triple read. Fixed layouts live in `tests/gluing_layouts.py`,
-  and the read is pinned in `tests/golden/gluing.json`.
-
 ### Planned
 - **A heavy-tail guard that reads the noise, not the modes.** The row bound behind the switched
   floor (`null_providers.row_influence`) measures how much any single row lifts the *top*
@@ -34,6 +23,29 @@ version.
   whose only large row contributions belong to a resolved mode keeps the closed form. It is held
   to the release gate: no accuracy metric may move the worse way, and both reads must come back to
   0.2.7's cost.
+
+## [0.2.13] - 2026-12-02
+
+`experimental.glue` reads what several views of one set of rows share. Every other read returns the
+same number as in 0.2.12.
+
+### Added
+- **`experimental.glue`: what several views of one set of rows share.** Each view's resolved count
+  is its own read. Two views share the canonical correlations of their resolved bases that stand
+  above the Jacobi-ensemble Tracy-Widom edge (TW2, with the complex centring, for complex views).
+  For three views, `triple` counts the modes all three share, per third view. Its null is a
+  parametric surrogate that keeps each view's measured spikes and the measured pair structure.
+  With `ordered=True`, for rows with serial dependence, each view's count is read against the
+  new `null_providers.circular_shift` floor and the pair count against a circular shift of one
+  view's rows. Ordered rows have no triple read. Fixed layouts live in `tests/gluing_layouts.py`,
+  and the read is pinned in `tests/golden/gluing.json`.
+- **`null_providers.circular_shift`**, the noise floor for rows with serial dependence: each
+  column is shifted by its own random offset, which keeps every column's autocorrelation and breaks
+  the alignment between columns.
+
+### Changed
+- **Each release's Zenodo version holds the paper.** The version for a tag carries
+  `research/PAPER.pdf` beside the GitHub archive of the tag.
 
 ## [0.2.12] - 2026-11-10
 
